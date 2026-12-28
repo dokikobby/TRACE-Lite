@@ -1,0 +1,58 @@
+__pycache__/
+.pytest_cache/
+.venv/
+.claude/
+.DS_Store
+audit*.json
+.streamlit/secrets.toml
+.env
+.env.*
+
+# Files downloaded from the app. results.csv is part of the submission and stays.
+for_review*.csv
+report_*.csv
+
+# Analyst reviews. The journal is kept outside the project; these lines are a second guard.
+.trace_lite/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+analyst_feedback*.csv
+
+# Temporary files that SQLite keeps next to a database.
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+
+# Repeated downloads and copies: "results (1).csv", "results-2.csv", "results copy.csv".
+results[ -]*.csv
+transactions[ -]*.csv
+* ([0-9]*).csv
+
+# Virtual environments, logs and editor folders.
+venv/
+env/
+*.log
+nohup.out
+.vscode/
+.idea/
+.ipynb_checkpoints/
+*.swp
+
+# Keys, passwords and archives.
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials*.json
+*.zip
+*.tar
+*.tar.*
+*.tgz
+*.7z
+*.rar

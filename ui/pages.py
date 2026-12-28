@@ -1,0 +1,674 @@
+"""The five screens. They display results and never calculate scores."""
+
+from __future__ import annotations
+
+from collections import Counter
+
+import pandas as pd
+import streamlit as st
+
+from feedback.store import CASE, TRANSACTION
+from trace_lite.explain import GUESS, advice, cap_example, explain_account, explain_transaction
+from trace_lite.links import CaseLinks, DirectLink, Side
+from trace_lite.model import ROLE_LABELS, accounts_text, money, plural, transfers
+from trace_lite.pipeline import Analysis
+from trace_lite.report import (
+    DISCLAIMER,
+    account_report_csv,
+    account_summary,
+    audit_json,
+    results_csv,
+)
+from trace_lite.rules import CONTEXT, PATTERN, REGISTRY
+from trace_lite.scoring import HIGH, LOW, MEDIUM
+
+from . import feedback_view, graph_view, network, tables, theme
+from .network import ACCOUNT, PAIR
+
+DATA, RISKS, CASES, GRAPH, ABOUT = "Данные", "Риски", "Дела", "Граф", "Как это работает"
+PAGES = [DATA, RISKS, CASES, GRAPH, ABOUT]
+
+COLUMNS = {
+    "Оценка": st.column_config.ProgressColumn("Оценка", min_value=0, max_value=100, format="%d", width="small",
+                                              color=theme.MUTED),
+    "Сумма, ₸": st.column_config.NumberColumn(format="localized"),
+    "Отправлено ему, ₸": st.column_config.NumberColumn(format="localized"),
+    "Получено от него, ₸": st.column_config.NumberColumn(format="localized"),
+    "Время": st.column_config.DatetimeColumn(format="DD.MM.YYYY HH:mm:ss"),
+    "Причины": st.column_config.TextColumn(width="large"),
+    "Объяснение": st.column_config.TextColumn(width="large"),
+}
+CHART = {"displayModeBar": False, "scrollZoom": True}
+MAX_STYLED_CELLS = 200_000  # pandas refuses to colour much larger tables
+LEVEL_COLOR = {tables.LEVEL_MARK[x]: f"color: {theme.COLOR[x]}" for x in (HIGH, MEDIUM, LOW)}
+
+
+def _table(frame, height: int = 560, **kwargs):
+    """A table no taller than its rows, so a short one has no empty grid."""
+    height = min(height, 38 + 35 * max(1, len(frame)))
+    columns = {k: v for k, v in COLUMNS.items() if k in frame.columns}
+    if "Уровень" in frame.columns and frame.size <= MAX_STYLED_CELLS:
+        frame = frame.style.map(LEVEL_COLOR.get, subset=["Уровень"])
+    return st.dataframe(frame, hide_index=True, width="stretch", height=height, column_config=columns, **kwargs)
+
+
+def _open(page: str, **state) -> None:
+    st.session_state["page"] = page
+    for key, value in state.items():
+        st.session_state[key] = value
+
+
+def review_marks(analysis: Analysis) -> dict:
+    """Marks made on this exact file. Another file has its own, even if IDs repeat."""
+    return st.session_state.setdefault("marked", {}).setdefault(analysis.dataset.fingerprint, {})
+
+
+def _mark_button(analysis: Analysis, kind: str, name: str) -> None:
+    marked = review_marks(analysis)
+    key = (kind, name)
+    if key in marked:
+        st.button("✓ Отмечено. Снять отметку", key=f"unmark_{kind}_{name}", on_click=marked.pop, args=(key, None))
+    else:
+        st.button(
+            "Отметить для проверки", key=f"mark_{kind}_{name}", type="primary",
+            on_click=marked.__setitem__, args=(key, True),
+        )
+
+
+def file_summary(analysis: Analysis) -> str:
+    count = plural(len(analysis.dataset.transactions), "операция", "операции", "операций")
+    return f"{count}, {accounts_text(len(analysis.dataset.accounts))}"
+
+
+def welcome_page(demo: bool) -> None:
+    left, right = st.columns([1.25, 1], gap="large")
+    with left:
+        st.html(
+            '<div class="tl-title">Проследите путь денег</div>'
+            '<div class="tl-lead">TRACE находит переводы, которые стоит проверить, объясняет каждую оценку '
+            "и показывает, как деньги шли между счетами.</div>"
+        )
+        st.write("Загрузите CSV с транзакциями в панели слева или начните с готового примера.")
+        if demo:
+            st.button("Открыть демо-файл", key="demo_start", type="primary",
+                      on_click=st.session_state.__setitem__, args=("use_demo", True))
+    with right.container(border=True):
+        theme.level_key()
+    st.caption(DISCLAIMER)
+
+
+def data_page(analysis: Analysis) -> None:
+    data = analysis.dataset
+    a, b, c, d = st.columns([1, 1, 1.5, 1.7])
+    a.metric("Транзакций", f"{len(data.transactions):,}".replace(",", " "))
+    b.metric("Счетов", len(data.accounts))
+    c.metric("Общая сумма", money(data.total_amount))
+    times = [t.ts for t in data.transactions]
+    d.metric("Период", f"{min(times):%d.%m} – {max(times):%d.%m.%Y}")
+    if data.issues:
+        st.warning(f"Не удалось прочитать строк: {len(data.issues)}. Они не участвуют в анализе.")
+        st.dataframe(
+            [{"Строка": i.line, "Операция": i.transaction_id, "Проблема": i.message} for i in data.issues[:500]],
+            hide_index=True, width="stretch",
+        )
+    for note in data.warnings:
+        st.info(note)
+    _table(tables.raw_table(analysis), height=520)
+
+
+def risks_page(analysis: Analysis) -> None:
+    counts = Counter(s.level for s in analysis.transactions.values())
+    a, b, c = st.columns(3)
+    a.metric(":red[■] Высокий риск, 70–100", counts[HIGH])
+    b.metric(":yellow[◆] Средний риск, 40–69", counts[MEDIUM])
+    c.metric(":green[●] Низкий риск, 0–39", counts[LOW])
+
+    left, middle, right = st.columns([1.35, 2, 2], vertical_alignment="bottom")
+    kind = left.segmented_control("Что показать", ["Операции", "Счета"], default="Операции", key="risk_kind", required=True)
+    chosen = middle.multiselect(
+        "Уровень", [HIGH, MEDIUM, LOW], default=[HIGH, MEDIUM], key="risk_levels", placeholder="Все уровни"
+    )
+    query = right.text_input("Найти счёт или операцию", key="risk_query", placeholder="Например, ACC0127").strip().casefold()
+
+    by_account = kind == "Счета"
+    frame = tables.account_table(analysis) if by_account else tables.transaction_table(analysis)
+    if chosen:
+        frame = frame[frame["Уровень"].isin([tables.LEVEL_MARK[x] for x in chosen])]
+    names = ["Счёт"] if by_account else ["Операция", "Отправитель", "Получатель"]
+    if query:
+        frame = frame[frame[names].apply(lambda col: col.str.casefold().str.contains(query, regex=False)).any(axis=1)]
+    frame = frame.reset_index(drop=True)
+    st.caption(f"Найдено: {len(frame)}. Сначала самые рискованные. Выберите строку, чтобы увидеть расчёт.")
+    if frame.empty:
+        st.info("Ничего не найдено. Измените уровень или запрос.")
+        return
+    listing, details = st.columns([1.7, 1], gap="large")
+    with listing:
+        event = _table(
+            frame, height=640, on_select="rerun", selection_mode="single-row",
+            column_order=ACCOUNT_ORDER if by_account else TRANSACTION_ORDER,
+            key=f"risk_table_{kind}_{'-'.join(chosen)}_{query}",
+        )
+    selected = event.selection.rows[0] if event.selection.rows else 0
+    if selected >= len(frame):
+        selected = 0
+    row = frame.iloc[selected]
+    with details:
+        if by_account:
+            _account_details(analysis, row["Счёт"])
+        else:
+            _transaction_details(analysis, row["Операция"], row["Дело"])
+
+
+# The full reasons are next to the list, so that column goes last.
+TRANSACTION_ORDER = ["Оценка", "Уровень", "Операция", "Сумма, ₸", "Время", "Отправитель", "Получатель", "Дело", "Причины"]
+ACCOUNT_ORDER = ["Оценка", "Уровень", "Счёт", "Отправлено", "Получено", "Причины"]
+
+
+def _score_details(score, why, expanded: bool) -> None:
+    """The reasons, what may explain them, what to check and how the score adds up."""
+    st.markdown("**Почему такая оценка**")
+    lines = [f"- {_plain(reason)}" for reason in score.reasons]
+    lines += [f"- Также учтено. {_plain(sign)}" for sign in why.more_signs]
+    st.markdown("\n".join(lines))
+    if why.check:
+        theme.next_step(why.innocent, GUESS, why.check)
+    if not why.steps and not why.not_added:
+        return
+    with st.expander(f"Расчёт: {why.formula}" if why.formula else "Как посчитана оценка", expanded=expanded):
+        if why.steps:
+            theme.steps([(step.change, step.text) for step in why.steps], score.value)
+        if why.not_added:
+            st.markdown("**Найдено, но не добавлено к оценке,** чтобы не считать одно и то же дважды")
+            st.markdown("\n".join(f"- {_plain(note)}" for note in why.not_added))
+        if why.steps:
+            st.markdown("**Учтённые признаки и связанные операции**")
+            _table(tables.contribution_table(score))
+
+
+def _transaction_details(analysis: Analysis, tx_id: str, case_id: str, on_graph: bool = False) -> None:
+    tx, score = analysis.context.by_id[tx_id], analysis.transactions[tx_id]
+    theme.score_head(tx_id, score.value, score.level)
+    items = {
+        "Сумма": money(tx.amount), "Отправитель": tx.sender, "Получатель": tx.receiver,
+        "Время": f"{tx.ts:%d.%m.%Y %H:%M:%S}", "Канал": tx.channel or "неизвестен", "Город": tx.city or "неизвестен",
+    }
+    if on_graph:
+        theme.transfer(tx.sender, tx.receiver, money(tx.amount))
+        for shown_above in ("Сумма", "Отправитель", "Получатель"):
+            del items[shown_above]
+        age = tx.sender_age_days
+        items["Возраст счёта отправителя"] = "неизвестен" if age is None else plural(age, "день", "дня", "дней")
+        items["Дело"] = case_id or "не входит в дела"
+    theme.facts(items)
+    _score_details(score, explain_transaction(analysis, tx_id), expanded=not on_graph)
+    with st.container(horizontal=True):
+        _mark_button(analysis, "операция", tx_id)
+        if case_id:
+            st.button("Открыть дело", key="tx_case", on_click=_open, args=(CASES,), kwargs={"case_id": case_id})
+        if on_graph:
+            for title, account in (("Счёт отправителя", tx.sender), ("Счёт получателя", tx.receiver)):
+                st.button(title, key=f"graph_to_{account}", on_click=_select, args=((ACCOUNT, account),))
+        else:
+            st.button("Показать на графе", key="tx_graph", on_click=_open, args=(GRAPH,),
+                      kwargs={"graph_account": tx.sender})
+    feedback_view.panel(analysis, TRANSACTION, tx_id, score.value)
+
+
+def _account_details(analysis: Analysis, account: str, on_graph: bool = False) -> None:
+    score = analysis.accounts[account]
+    sent, got = (side.get(account, []) for side in (analysis.context.outgoing, analysis.context.incoming))
+    theme.score_head(account, score.value, score.level)
+    items = {
+        "Отправлено": f"{money(sum(t.amount for t in sent))}, переводов:\u00a0{len(sent)}",
+        "Получено": f"{money(sum(t.amount for t in got))}, переводов:\u00a0{len(got)}",
+    }
+    cases = [c for c in analysis.cases if account in c.roles]
+    if on_graph:
+        items["Связанных счетов"] = str(len(network.partners(analysis, account)))
+        for case in cases:
+            items[f"Роль в {case.id}"] = ", ".join(ROLE_LABELS[r] for r in case.roles[account])
+    theme.facts(items)
+    _score_details(score, explain_account(analysis, account), expanded=not on_graph)
+    with st.container(horizontal=True):
+        _mark_button(analysis, "счёт", account)
+        if on_graph:
+            for case in cases:
+                st.button(f"Открыть дело {case.id}", key=f"graph_{case.id}", on_click=_open,
+                          args=(CASES,), kwargs={"case_id": case.id})
+            if account != st.session_state["graph_account"]:
+                st.button("Сделать начальным", key="graph_center", on_click=_center_on, args=(account,))
+        else:
+            st.button("Показать на графе", key="acc_graph", on_click=_open, args=(GRAPH,),
+                      kwargs={"graph_account": account})
+        _report_button(analysis, account)
+    if on_graph:
+        with st.expander("Краткая справка"):
+            st.write(_plain(account_summary(analysis, account)))
+            st.caption("Составлена автоматически по рассчитанным признакам, без ИИ. Это черновик для аналитика.")
+
+
+def _report_button(analysis: Analysis, account: str) -> None:
+    st.download_button(
+        "Скачать отчёт (CSV)", account_report_csv(analysis, account), f"report_{account}.csv",
+        "text/csv", key=f"report_{account}",
+    )
+
+
+def cases_page(analysis: Analysis) -> None:
+    if not analysis.cases:
+        st.info("Связанных групп подозрительных операций не найдено.")
+        return
+    by_id = {c.id: c for c in analysis.cases}
+    inside = {t.id for c in analysis.cases for t in c.transactions}
+    alone = [t for t in analysis.context.txs
+             if analysis.transactions[t.id].level == HIGH and t.id not in inside]
+    st.write(
+        f"Система собрала {len(inside)} связанных операций в {len(by_id)} дел. "
+        "Операции попадают в одно дело, только если это один и тот же денежный поток "
+        "или им управляет один ключевой счёт."
+    )
+    if st.session_state.get("case_id") not in by_id:
+        st.session_state["case_id"] = analysis.cases[0].id
+    case = by_id[
+        st.selectbox(
+            "Дело", list(by_id), key="case_id",
+            format_func=lambda i: f"{by_id[i].score} · {by_id[i].title} · операций: "
+            f"{len(by_id[i].transactions)} · {by_id[i].start:%d.%m %H:%M} · {i}",
+        )
+    ]
+    links = CaseLinks(analysis.cases)
+    summary, score = st.columns([1.7, 1], gap="large")
+    with score:
+        theme.score_head(case.id, case.score, case.level)
+        st.caption("Оценка дела — наибольшая среди его операций.")
+        near = len(links.direct(case.id))
+        if near:
+            st.caption(f"Есть общие счета ещё с {plural(near, 'делом', 'делами', 'делами')}. Подробности внизу страницы.")
+    with summary:
+        st.subheader("Что обнаружено")
+        for finding in case.findings:
+            st.markdown(f"- **{REGISTRY[finding.rule_id].title}.** {_plain(finding.summary)}")
+        if case.joins:
+            st.info("Почему это одно дело: " + "; ".join(case.joins) + ".")
+        a, b, c = st.columns([1, 1, 2])
+        a.metric("Операций", len(case.transactions))
+        b.metric("Счетов", len(case.roles))
+        c.metric("Оборот по шагам", money(case.turnover),
+                 help="Сумма всех переводов дела. Одни и те же деньги учтены на каждом шаге.")
+
+    total = len(case.transactions)
+    step = st.slider("Проследить движение денег: показать шагов", 1, total, total, key=f"step_{case.id}")
+    visible = {t.id for t in case.transactions[:step]}
+    last = case.transactions[step - 1]
+    st.caption(_plain(f"Шаг {step} из {total}: {last.ts:%d.%m %H:%M}, {last.sender} → {last.receiver}, {money(last.amount)}"))
+    positions = graph_view.case_positions(case)
+    widest = max(Counter(round(x) for x, _ in positions.values()).values())
+    st.plotly_chart(
+        graph_view.network_figure(
+            analysis, list(case.transactions), positions, visible=visible, roles=case.roles,
+            label_amounts=True, height=min(760, 230 + 56 * widest),
+        ),
+        width="stretch", config=CHART, theme=None, key=f"case_chart_{case.id}",
+    )
+    _case_checks(analysis, case)
+    st.subheader("Хронология")
+    _table(tables.timeline_table(analysis, case))
+    why, accounts = st.columns([1.25, 1], gap="large")
+    with why:
+        st.subheader("Почему каждая операция в этом деле")
+        st.markdown(
+            "\n".join(
+                f"- **{_plain(t.id)}**, {_plain(money(t.amount))}. {_plain('; '.join(case.membership[t.id]))}"
+                for t in case.transactions
+            )
+        )
+    with accounts:
+        st.subheader("Счета в деле")
+        _table(tables.case_account_table(analysis, case))
+        _mark_button(analysis, "дело", case.id)
+    feedback_view.panel(analysis, CASE, case.id, case.score)
+    _shared_accounts(analysis, case, links)
+    if alone:
+        with st.expander(f"Высокий риск вне дел: {len(alone)}"):
+            st.caption("Эти операции выделяются сами по себе, связи с другими не найдено.")
+            frame = tables.transaction_table(analysis)
+            _table(frame[frame["Операция"].isin([t.id for t in alone])].drop(columns="Дело"))
+
+
+def _case_checks(analysis: Analysis, case) -> None:
+    st.subheader("Что проверить дальше")
+    guesses, checks = {}, []
+    for finding in case.findings:
+        title = REGISTRY[finding.rule_id].title
+        guesses[title], check = advice(analysis.context, finding)
+        checks.append(f"- **{title}.** {_plain(check)}")
+    st.markdown("\n".join(checks))
+    guess = " ".join(guesses.values())
+    st.markdown(f"**Возможное обычное объяснение.** {_plain(guess)}")
+    st.caption(GUESS)
+
+
+LINK_NOTE = (
+    "Общий счёт не доказывает, что люди действовали вместе, что у счетов один владелец или что было нарушение. "
+    "Такие совпадения бывают случайными. На оценки и состав дел они не влияют."
+)
+MAX_LINKS = 10  # shown one by one; the table lists every one
+
+
+def _strength(weak: bool) -> str:
+    return "слабая" if weak else "более заметная"
+
+
+def _side_text(side: Side) -> str:
+    """What the account did in one case, in facts from the file."""
+    parts = [
+        f"{word} {transfers(len(txs))} на {money(sum(t.amount for t in txs))}"
+        for word, txs in (("отправил", side.sent), ("получил", side.received)) if txs
+    ]
+    days = sorted({t.ts.date() for t in side.sent + side.received})
+    when = f"{days[0]:%d.%m}" if len(days) == 1 else f"{days[0]:%d.%m} – {days[-1]:%d.%m}"
+    roles = ", ".join(ROLE_LABELS[r] for r in side.roles)
+    return f"{', '.join(parts)}, {when}" + (f". Роль: {roles}" if roles else "")
+
+
+def _path_text(link) -> str:
+    """The path in words. Arrows would look like money moving."""
+    names = [f"через {', '.join(a.account for a in step.accounts)}" for step in link.steps]
+    return ", затем ".join([f"{name} к {step.case_id}" for name, step in zip(names, link.steps[:-1])] + names[-1:])
+
+
+def _shared_accounts(analysis: Analysis, case, links: CaseLinks) -> None:
+    """Navigation between cases. It reads finished cases and changes nothing."""
+    st.subheader("Общие счета между делами")
+    # The page keeps its scroll position when another case is opened from here.
+    st.caption(f"Открыто дело {_plain(case.id)}, {_plain(case.title)}.")
+    direct, indirect = links.direct(case.id), links.indirect(case.id)
+    if direct:
+        st.info(LINK_NOTE)
+        for link in direct[:MAX_LINKS]:
+            _direct_link(analysis, case, link)
+        if len(direct) > MAX_LINKS:
+            st.caption(f"Показано {MAX_LINKS} связанных дел из {len(direct)}. Остальные есть в таблице ниже.")
+    else:
+        st.write("Ни один счёт этого дела не встречается в других делах.")
+    if indirect:
+        st.markdown("**Косвенные связи**")
+        st.caption("Общих счетов с этими делами нет. К ним ведёт только путь через другие дела, "
+                   "поэтому такая связь ещё менее надёжна, чем прямая. Показан один из кратчайших путей.")
+        st.markdown("\n".join(
+            f"- **{_plain(link.case_id)}:** {_plain(_path_text(link))}"
+            + (". На пути есть слабая связь." if link.weak else ".")
+            for link in indirect[:MAX_LINKS]
+        ))
+        if len(indirect) > MAX_LINKS:
+            st.caption(f"Показано {MAX_LINKS} косвенных связей из {len(indirect)}.")
+    pairs = links.pairs()
+    if pairs:
+        with st.expander(f"Все общие счета в файле: {len(links.shared)}"):
+            if not direct:
+                st.info(LINK_NOTE)
+            _table(tables.shared_account_table(pairs, _strength))
+            st.markdown("\n".join(
+                f"- Группа связанных дел: {_plain(', '.join(group))}" for group in links.groups()
+            ))
+
+
+def _direct_link(analysis: Analysis, case, link: DirectLink) -> None:
+    other = next(c for c in analysis.cases if c.id == link.case_id)
+    with st.container(border=True):
+        st.markdown(f"**{_plain(other.id)}**, {_plain(other.title)}: {_strength(link.weak)} связь")
+        for shared in link.accounts:
+            if shared.weak:
+                why = "Слабая связь: в каждом из двух дел счёт только отправлял или только получал деньги."
+            elif shared.here.passes_money or shared.there.passes_money:
+                why = "Связь заметнее: хотя бы в одном деле счёт и получал, и отправлял деньги."
+            else:
+                why = "Связь заметнее: счёт был одним из главных в обоих делах."
+            st.markdown(
+                f"**{_plain(shared.account)}**\n"
+                f"- В этом деле: {_plain(_side_text(shared.here))}\n"
+                f"- В {_plain(other.id)}: {_plain(_side_text(shared.there))}\n"
+                f"- {why}"
+            )
+        with st.container(horizontal=True):
+            st.button(f"Открыть дело {_plain(other.id)}", key=f"linkcase_{other.id}",
+                      on_click=_open, args=(CASES,), kwargs={"case_id": other.id})
+            for shared in link.accounts:
+                st.button(f"Показать {_plain(shared.account)} на графе", key=f"linkacc_{other.id}_{shared.account}",
+                          on_click=_open, args=(GRAPH,), kwargs={"graph_account": shared.account})
+
+
+GRAPH_STATE = ("graph_account", "graph_steps", "graph_ordinary", "graph_pick", "graph_tx")
+
+
+def _select(pick: tuple | None) -> None:
+    """Select on the graph. A new chart key makes the chart forget its own selection."""
+    st.session_state["graph_pick"] = pick
+    st.session_state["graph_draw"] = st.session_state.get("graph_draw", 0) + 1
+
+
+def _chart_clicked(key: str, allowed: list[tuple]) -> None:
+    pick = network.clicked(st.session_state[key].selection.points, allowed)
+    if pick:
+        _select(pick)
+
+
+def _center_on(account: str) -> None:
+    st.session_state["graph_account"] = account
+
+
+def graph_page(analysis: Analysis) -> None:
+    state, scores = st.session_state, analysis.accounts
+    # Streamlit forgets the controls of a closed page, so coming back from a case
+    # would lose the place in the network.
+    for key, value in state.get("graph_saved", {}).items():
+        if key not in state:
+            state[key] = value
+    ranked = sorted(scores, key=lambda a: (-scores[a].value, a))
+    if state.get("graph_account") not in scores:
+        state["graph_account"] = ranked[0]
+
+    left, middle, right = st.columns([2, 2, 1.6], gap="medium", vertical_alignment="bottom")
+    anchor = left.selectbox(
+        "Начальный счёт", ranked, key="graph_account",
+        format_func=lambda a: f"{a} · {scores[a].value} · {scores[a].level}",
+    )
+    ordinary = right.toggle("Показать и обычные переводы", key="graph_ordinary")
+    scope = (analysis.dataset.fingerprint, anchor)
+    if state.get("graph_scope") != scope:  # another account or file: start afresh
+        state["graph_scope"], state["graph_pick"] = scope, None
+
+    net = network.build_network(analysis, anchor, ordinary)
+    if not net.steps:
+        st.info("У этого счёта нет переводов другим счетам, поэтому рисовать нечего.")
+        _account_details(analysis, anchor, on_graph=True)
+        return
+    state["graph_steps"] = min(max(state.get("graph_steps") or 2, 1), net.steps)
+    if net.steps > 1:
+        step = middle.slider("Шагов от начального счёта", 1, net.steps, key="graph_steps",
+                             help="Шаг 1: переводы самого счёта. Каждый следующий шаг добавляет переводы счетов, найденных на предыдущем.")
+    else:
+        step = 1
+        middle.caption("Вся сеть этого счёта видна за один шаг.")
+    view = net.at(step, scores)
+
+    options = network.choices(view, scores)
+    if state.get("graph_pick") not in options:
+        state["graph_pick"] = None
+    choose, reset = st.columns([4, 1.6], vertical_alignment="bottom")
+    pick = choose.selectbox(
+        "Выбрать счёт или перевод (можно и нажать на графе)", options, key="graph_pick", index=None,
+        placeholder="Ничего не выбрано, показан весь граф",
+        format_func=lambda p: _pick_name(p, view), on_change=lambda: _select(state["graph_pick"]),
+    )
+    reset.button("Сбросить выбор", key="graph_reset", width="stretch", disabled=pick is None,
+                 on_click=_select, args=(None,))
+
+    chart, details = st.columns([1.9, 1], gap="large")
+    tx_id = None
+    with details:  # first, because the chosen transfer decides what is highlighted
+        if pick and pick[0] == PAIR:
+            tx_id = _arrow_details(analysis, network.pairs(view.transactions)[pick[1:]])
+        else:
+            _account_details(analysis, pick[1] if pick else anchor, on_graph=True)
+    with chart:
+        st.markdown(f"Показано: {accounts_text(len(view.levels))}, {transfers(len(view.transactions))}.")
+        st.caption(" ".join(_limits(analysis, net, view, step)))
+        visible, cases = network.highlight(analysis, view, pick, tx_id) if pick else (None, [])
+        if cases:
+            parts = [f"{c.id}, {len(visible & set(c.membership))} из {len(c.transactions)}" for c in cases]
+            st.markdown(_plain(f"Выделены переводы дела на графе: {'; '.join(parts)}."))
+        elif pick:
+            st.markdown("Выбранное не входит в дела, поэтому выделены только его собственные переводы.")
+        else:  # always one line here, so the chart does not jump after a click
+            st.markdown("Нажмите на счёт или стрелку, чтобы выделить их путь и увидеть детали.")
+        layout = network.flow_layout(net, net.at(net.steps, scores))
+        positions = {a: layout[a] for a in view.levels}
+        ys = [y for _, y in positions.values()]
+        key = f"account_chart_{state.get('graph_draw', 0)}"
+        st.plotly_chart(
+            graph_view.network_figure(
+                analysis, list(view.transactions), positions, focus=anchor, visible=visible, pick=pick, clickable=True,
+                label_amounts=len(view.transactions if visible is None else visible) <= 12,
+                height=int(max(300, 40 + 56 * (max(ys) - min(ys) + 2))),
+            ),
+            width="stretch", config=CHART, theme=None, key=key, selection_mode="points",
+            on_select=lambda: _chart_clicked(key, options),
+        )
+        st.caption("Стрелка идёт от отправителя к получателю. Число у счёта — его оценка риска. "
+                   "Белая рамка — начальный счёт, белое кольцо — выбранный.")
+
+    account = pick[1] if pick and pick[0] == ACCOUNT else anchor
+    linked, own = st.columns([1, 1.7], gap="large")
+    with linked:
+        st.subheader("Связанные счета")
+        st.caption(_plain(f"Все, с кем {account} обменивался деньгами в файле."))
+        _table(tables.partner_table(analysis, network.partners(analysis, account)), height=420)
+    with own:
+        st.subheader(_plain(f"Операции счёта {account}"))
+        st.caption("Все операции из файла, даже если на графе они скрыты.")
+        frame = tables.transaction_table(analysis)
+        _table(frame[(frame["Отправитель"] == account) | (frame["Получатель"] == account)], height=420,
+               column_order=TRANSACTION_ORDER)
+    state["graph_saved"] = {key: state[key] for key in GRAPH_STATE if key in state}
+
+
+def _pick_name(pick: tuple, view: network.View) -> str:
+    if pick[0] == ACCOUNT:
+        return f"Счёт {pick[1]}"
+    count = len(network.pairs(view.transactions).get(pick[1:], ()))
+    return f"Перевод {pick[1]} → {pick[2]}" + (f" ({transfers(count)})" if count > 1 else "")
+
+
+def _limits(analysis: Analysis, net: network.Network, view: network.View, step: int) -> list[str]:
+    """What the graph leaves out, so that it never looks complete when it is not."""
+    notes = []
+    if view.more_transactions:
+        rest = transfers(view.more_transactions)
+        if view.more_accounts:
+            rest = f"{accounts_text(view.more_accounts)} и {rest}"
+        if step < net.steps:
+            notes.append(f"Показана не вся сеть. Дальше ещё {rest}. Увеличьте число шагов.")
+        else:
+            notes.append(f"Показана не вся сеть. За пределом в {net.limit} шаг{'а' if net.limit < 5 else 'ов'} ещё {rest}. "
+                         "Чтобы пойти дальше, сделайте начальным крайний счёт.")
+    elif not view.crowded_out:
+        notes.append("Это вся связанная сеть" + (" переводов со средним и высоким риском." if net.only_risky else "."))
+    if view.crowded_out:
+        notes.append(f"Чтобы граф читался, скрыто {accounts_text(view.crowded_out)} с их переводами. "
+                     "Показаны ближайшие, затем самые рискованные.")
+    if net.only_risky:
+        hidden = sum(
+            1 for t in analysis.context.txs
+            if analysis.transactions[t.id].level == LOW and (t.sender in view.levels or t.receiver in view.levels)
+        )
+        if hidden:
+            notes.append(f"Обычные переводы этих счетов скрыты: {hidden}.")
+    elif not st.session_state.get("graph_ordinary"):
+        notes.append("У счёта нет переводов со средним и высоким риском, поэтому показаны обычные.")
+    return notes
+
+
+def _arrow_details(analysis: Analysis, txs: list) -> str:
+    """The transfers behind one arrow. Returns the one being inspected."""
+    by_id = {t.id: t for t in txs}
+    if len(txs) == 1:
+        tx_id = txs[0].id
+    else:
+        if st.session_state.get("graph_tx") not in by_id:
+            st.session_state["graph_tx"] = max(txs, key=lambda t: analysis.transactions[t.id].value).id
+        tx_id = st.selectbox(
+            f"В этой стрелке {transfers(len(txs))}, всего {money(sum(t.amount for t in txs))}. Какой показать?",
+            list(by_id), key="graph_tx",
+            format_func=lambda i: f"{by_id[i].ts:%d.%m %H:%M} · {money(by_id[i].amount)} · "
+            f"оценка {analysis.transactions[i].value} · {i}",
+        )
+    case = network.case_of(analysis, tx_id)
+    _transaction_details(analysis, tx_id, case.id if case else "", on_graph=True)
+    return tx_id
+
+
+def about_page(analysis: Analysis) -> None:
+    st.warning(DISCLAIMER)
+    st.markdown(
+        "**Как считается оценка.** Берётся самый сильный найденный признак, к нему добавляются "
+        "баллы за дополнительные. Слабые признаки сами по себе не дают высокий риск. "
+        "Размер суммы сам по себе даёт не больше среднего риска. "
+        "Город, канал и возраст счёта никогда не бывают единственной причиной высокой оценки: "
+        "при «невозможном перемещении» важна скорость, а не сам город."
+    )
+    st.markdown(
+        f"**Предел для дополнительных признаков.** Пример: {_plain(cap_example(analysis.config))}.\n\n"
+        "**Пересечения.** Если два признака говорят об одном и том же, баллы даёт только более сильный. "
+        "Например, быстрый транзит не добавляется к цепочке посредников. "
+        "Такие признаки перечислены в расчёте каждой оценки.\n\n"
+        "**Обычное объяснение и проверка.** Рядом с оценкой показано, что могло быть обычной причиной и что стоит узнать. "
+        "Это подсказки для человека: на баллы они не влияют и ничего не доказывают.\n\n"
+        "**Общие счета между делами.** На странице дела видно, какие его счета встречаются в других делах. "
+        "Это помощь в навигации, а не признак риска: оценки и состав дел от неё не меняются. "
+        "Связь слабая, если в обоих делах счёт только отправлял или только получал деньги и не был главным в обоих. "
+        "Косвенная связь проходит через промежуточные дела. "
+        "В демо-файле пять общих счетов, а при случайной расстановке счетов по делам их в среднем около девяти. "
+        "Поэтому общий счёт сам по себе ни о чём не говорит.\n\n"
+        "**Мнения аналитика.** У операции и у дела человек может записать своё мнение и комментарий. "
+        "Они хранятся отдельно, только на этом компьютере, и не меняют оценки, правила и results.csv. "
+        "Программа на них не обучается."
+    )
+    kinds = {PATTERN: "основной", CONTEXT: "пояснение"}
+    _table(
+        pd.DataFrame(
+            [
+                {
+                    "Признак": r.title, "Баллы": analysis.config.rules[r.id].points,
+                    "Свой": "да" if r.original else "", "Тип": kinds.get(r.kind, "дополнительный"),
+                    "Что проверяет": r.description,
+                }
+                for r in REGISTRY.values() if analysis.config.rules[r.id].enabled
+            ]
+        )
+    )
+    st.markdown(
+        "**Где система может ошибаться**\n"
+        "- Покупка машины, квартиры или оплата учёбы выглядит как необычно крупный перевод.\n"
+        "- Семья или друзья могут быстро передавать деньги дальше, и это похоже на цепочку.\n"
+        "- Сбор на общий подарок похож на сборный счёт, если деньги сразу отправили дальше.\n"
+        "- Город может быть указан неточно, например из-за VPN.\n"
+        "- Схему, для которой нет правила, система не заметит.\n"
+        "- Без разметки точность измерить нельзя. Пороги подобраны на одном файле."
+    )
+    st.markdown("**Версия расчёта.** Один и тот же файл с теми же настройками всегда даёт одинаковый результат.")
+    st.json(analysis.versions)
+    with st.container(horizontal=True):
+        if not analysis.dataset.issues:
+            st.download_button("Скачать results.csv", results_csv(analysis), "results.csv", "text/csv", key="results")
+        st.download_button("Скачать полный расчёт (JSON)", audit_json(analysis), "audit.json", "application/json", key="audit")
+    if analysis.dataset.issues:
+        st.info("results.csv недоступен: в файле есть нечитаемые строки, и список операций был бы неполным.")
+
+
+def _plain(text: str) -> str:
+    """Show text from the file literally, without Markdown formatting."""
+    for symbol in "\\`*_[]<>$~#|":
+        text = text.replace(symbol, "\\" + symbol)
+    return text
