@@ -14,7 +14,7 @@ from .rules import PATTERN, REGISTRY
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 
 DEFAULTS = {
-    "rules_version": "1.3.0",
+    "rules_version": "1.3.1",
     "limits": {
         "support_only_max": 60,
         "support_with_pattern_max": 15,

@@ -96,6 +96,13 @@ def _score_one(tx_id: str, findings: list[Finding], config: Config) -> Score:
         text = f"крупная сумма без подозрительного движения денег даёт не больше {ceiling} баллов"
         lines.append(Contribution("limit", "Ограничение", ceiling - total, text))
         total = ceiling
+    # City and account age may support a suspicion, but never make it High themselves.
+    counted = [line.rule_id for line in lines if line.points > 0]
+    if total >= HIGH_FROM and all(REGISTRY[rule_id].profile_only for rule_id in counted):
+        ceiling = HIGH_FROM - 1
+        text = f"город и возраст счёта без других признаков дают не больше {ceiling} баллов"
+        lines.append(Contribution("limit", "Ограничение", ceiling - total, text))
+        total = ceiling
     if total > 100:
         lines.append(Contribution("limit", "Ограничение", 100 - total, "оценка не выше 100"))
         total = 100
