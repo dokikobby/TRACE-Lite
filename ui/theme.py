@@ -28,6 +28,8 @@ RANGE = {LOW: f"0–{MEDIUM_FROM - 1}", MEDIUM: f"{MEDIUM_FROM}–{HIGH_FROM - 1
 CSS = f"""<style>
 .block-container {{padding: 2.2rem 2.5rem 4rem; max-width: 1560px}}
 [data-testid="stHeader"] {{background: transparent}}
+/* Holds only a short script, so it must not push the page down for a moment. */
+.st-key-top, [data-testid="stLayoutWrapper"]:has(> .st-key-top) {{position: absolute}}
 :focus-visible:not(input):not(textarea) {{outline: 2px solid {TEXT} !important; outline-offset: 2px}}
 [data-testid="stMetricValue"] {{font-variant-numeric: tabular-nums}}
 /* A long value moves to a second line instead of ending in dots. */
@@ -46,19 +48,35 @@ CSS = f"""<style>
 .st-key-page button[kind$="Active"], .st-key-page button[aria-checked="true"], .st-key-page button[aria-pressed="true"] {{
   color: {TEXT} !important; box-shadow: inset 0 -2px 0 {CRIMSON} !important}}
 
-/* Other switches and filter tags are neutral, so red keeps its meaning. */
-.st-key-risk_kind button[kind$="Active"],
-.st-key-risk_kind button[aria-checked="true"] {{
+/* Other switches and filters are neutral, so red keeps its meaning. */
+:is(.st-key-risk_kind, .st-key-level_filter) button:is([kind$="Active"], [aria-checked="true"], [aria-pressed="true"]) {{
   background: {LINE} !important; border-color: {QUIET} !important; color: {TEXT} !important}}
-/* Older Streamlit marks a tag with data-baseweb, newer with data-tag. */
-.st-key-risk_levels [data-baseweb="tag"], .st-key-risk_levels [data-tag] {{background: {LINE} !important; color: {TEXT} !important}}
+
+/* The open tab is white like the open section; only its line is red. */
+[role="tab"][aria-selected="true"], [role="tab"][aria-selected="true"] p {{color: {TEXT} !important}}
+
+/* Every page opens the same way: what it is and what it is for. */
+.tl-page h2 {{margin: 0 !important; padding: 0 !important; font-size: 1.6rem; font-weight: 600; color: {TEXT}}}
+.tl-page p {{margin: .25rem 0 0 !important; color: {MUTED}; max-width: 52rem; line-height: 1.5}}
+.tl-bar {{display: flex; gap: 2px; height: 10px; margin: .2rem 0 1rem}}
+.tl-bar i {{display: block; height: 100%; min-width: 4px}}
+.tl-levels {{display: grid; grid-template-columns: 1.1rem 1fr max-content; gap: .75rem .8rem; align-items: baseline}}
+.tl-levels b {{color: {TEXT}; font-weight: 600}} .tl-levels small {{display: block; color: {MUTED}; font-size: .9rem}}
+.tl-levels b.n {{font-size: 1.5rem; text-align: right; font-variant-numeric: tabular-nums}}
+.tl-case {{display: grid; grid-template-columns: 3.4rem 1fr; gap: 0 .6rem; align-items: baseline}}
+.tl-case b {{color: {TEXT}; font-weight: 600}} .tl-case b.n {{font-size: 1.3rem; font-variant-numeric: tabular-nums; white-space: nowrap}}
+.tl-case small {{grid-column: 2; color: {MUTED}; font-size: .9rem}}
+.tl-path {{margin: 0 !important; padding: 0 !important; list-style: none; counter-reset: step}}
+.tl-path li {{counter-increment: step; position: relative; margin: 0 0 .8rem !important; padding-left: 2.2rem !important; color: {MUTED}}}
+.tl-path li::before {{content: counter(step); position: absolute; left: 0; color: {TEXT}; font-weight: 600; font-size: 1.1rem}}
+.tl-path b {{color: {TEXT}; font-weight: 600}}
 
 .tl-head {{display: flex; flex-wrap: wrap; align-items: center; gap: .3rem 1rem}}
 .tl-brand {{display: flex; align-items: center; gap: .6rem; font-size: 1.5rem; font-weight: 700; color: {TEXT}}}
 .tl-brand span {{font-weight: 400; color: {MUTED}}}
 .tl-file {{margin-left: auto; text-align: right; color: {MUTED}; font-size: .9rem; overflow-wrap: anywhere}}
 .tl-file b {{color: {TEXT}; font-weight: 600}}
-.tl-name {{color: {TEXT}; font-size: 1.3rem; font-weight: 600; overflow-wrap: anywhere}}
+.tl-name {{color: {TEXT}; padding-top: .45rem; font-size: 1.3rem; font-weight: 600; overflow-wrap: anywhere}}
 .tl-score {{display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 .7rem; margin: .1rem 0 .5rem}}
 .tl-score b {{font-size: 2.9rem; line-height: 1.1; font-weight: 600; color: {TEXT}; font-variant-numeric: tabular-nums}}
 .tl-score small {{font-size: 1rem; color: {MUTED}}}
@@ -88,8 +106,8 @@ CSS = f"""<style>
 .tl-steps b {{color: {TEXT}; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums}}
 .tl-steps span {{color: {MUTED}; overflow-wrap: anywhere}}
 .tl-steps b.sum, .tl-steps span.sum {{color: {TEXT}; border-top: 1px solid {LINE}; padding-top: .45rem}}
-.tl-next {{margin-top: .4rem; padding: .8rem .95rem; background: {PANEL}; border: 1px solid {LINE}; border-radius: 6px}}
-.tl-next h5 {{margin: 0 0 .2rem !important; padding: 0 !important; font-size: 1rem; font-weight: 600; color: {TEXT}}}
+.tl-next {{padding-top: .8rem; border-top: 1px solid {LINE}}}
+.tl-next h5 {{margin: 0 0 .2rem !important; padding: 0 !important; font-size: 1.15rem; font-weight: 600; color: {TEXT}}}
 .tl-next p {{margin: 0 0 .9rem !important; color: {TEXT}; overflow-wrap: anywhere}}
 .tl-next p:last-child {{margin-bottom: 0 !important}}
 .tl-next small {{display: block; margin-top: .2rem; font-size: .85rem; color: {MUTED}}}
@@ -134,8 +152,13 @@ def apply() -> None:
 
 
 def header(place, name: str = "", details: str = "") -> None:
-    file = f'<div class="tl-file"><b>{escape(name)}</b><br>{escape(details)}</div>' if name else ""
+    more = f"<br>{escape(details)}" if details else ""
+    file = f'<div class="tl-file"><b>{escape(name)}</b>{more}</div>' if name else ""
     place.html(f'<div class="tl-head"><div class="tl-brand"><img src="{LOGO}" width="30" height="18" alt=""><div>TRACE <span>Lite</span></div></div>{file}</div>')
+
+
+def page(title: str, lead: str) -> None:
+    st.html(f'<div class="tl-page"><h2>{escape(title)}</h2><p>{escape(lead)}</p></div>')
 
 
 def score_head(name: str, value: int, level: str) -> None:
@@ -167,6 +190,19 @@ def steps(items: list[tuple[int, str]], total: int) -> None:
     st.html(f'<div class="tl-steps">{rows}<b class="sum">{total}</b><span class="sum">Итоговая оценка</span></div>')
 
 
+def path(items: list[tuple[str, str]]) -> None:
+    """Steps that really happen one after another."""
+    rows = "".join(f"<li><b>{escape(name)}</b> {escape(text)}</li>" for name, text in items)
+    st.html(f'<ol class="tl-path">{rows}</ol>')
+
+
+def case_line(score: int, level: str, title: str, details: str) -> None:
+    st.html(
+        f'<div class="tl-case"><b class="n"><span style="color:{COLOR[level]};font-size:.8em">{MARK[level]}</span> {score}</b>'
+        f"<b>{escape(title)}</b><small>{escape(details)}</small></div>"
+    )
+
+
 def next_step(innocent: str, guess: str, check: str) -> None:
     """A guess and a suggestion, set apart from what was calculated."""
     st.html(
@@ -193,13 +229,25 @@ def transfer(sender: str, receiver: str, amount: str) -> None:
     )
 
 
-def level_key() -> None:
-    meaning = {
-        HIGH: "Есть сильный признак. Проверьте в первую очередь.",
-        MEDIUM: "Есть необычное, но этого мало. Стоит посмотреть.",
-        LOW: "Заметных признаков риска нет.",
-    }
+MEANING = {
+    HIGH: "Есть сильный признак. Проверьте в первую очередь.",
+    MEDIUM: "Есть необычное, но этого мало. Стоит посмотреть.",
+    LOW: "Заметных признаков риска нет.",
+}
+
+
+def distribution(counts: dict[str, int]) -> None:
+    """How many of each level there are, to scale, and what the level means."""
+    bar = "".join(f'<i style="flex:{counts[x]} 0 0;background:{COLOR[x]}"></i>' for x in MEANING if counts[x])
     rows = "".join(
-        f'<span style="color:{COLOR[x]}">{MARK[x]}</span><b>{x}, {RANGE[x]}</b><span>{meaning[x]}</span>' for x in meaning
+        f'<span style="color:{COLOR[x]}">{MARK[x]}</span><div><b>{x}, {RANGE[x]}</b><small>{MEANING[x]}</small></div>'
+        f'<b class="n">{counts[x]}</b>' for x in MEANING
+    )
+    st.html(f'<div class="tl-bar">{bar}</div><div class="tl-levels">{rows}</div>')
+
+
+def level_key() -> None:
+    rows = "".join(
+        f'<span style="color:{COLOR[x]}">{MARK[x]}</span><b>{x}, {RANGE[x]}</b><span>{MEANING[x]}</span>' for x in MEANING
     )
     st.html(f'<div class="tl-name">Как читать оценку</div><div class="tl-fit"><div class="tl-key">{rows}</div></div>')

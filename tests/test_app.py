@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from trace_lite.report import DISCLAIMER
 from ui import pages
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,9 +20,37 @@ def start(data=DEMO, name="transactions.csv"):
     return app
 
 
+def visit(**names):
+    """A new session, as after opening or refreshing the page."""
+    app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30)
+    for key, value in names.items():
+        app.query_params[key] = value
+    return app.run()
+
+
+def open_demo():
+    return visit().button(key="demo_start").click().run()
+
+
+def address(app):
+    """What stands after "?" in the address. Some versions give a list for each name."""
+    return {key: value if isinstance(value, str) else value[0] for key, value in dict(app.query_params).items()}
+
+
+def refresh(app):
+    """The browser keeps the address and nothing else."""
+    return visit(**address(app))
+
+
 def go(app, page):
     app.session_state["page"] = page
     return app.run()
+
+
+def go_accounts(app):
+    """The list of accounts, where an account is marked and its report is downloaded."""
+    app.session_state["risk_kind"] = pages.ACCOUNTS
+    return go(app, pages.RISKS)
 
 
 @pytest.mark.parametrize("page", pages.PAGES)
@@ -38,7 +67,7 @@ def test_upload_shows_the_required_totals():
 
 def test_dashboard_scores_equal_results_csv():
     app = go(start(), pages.RISKS)
-    app.multiselect(key="risk_levels").set_value([]).run()
+    app.pills[0].set_value([]).run()
     shown = app.dataframe[0].value
     with (ROOT / "results.csv").open(encoding="utf-8") as source:
         expected = {r["transaction_id"]: int(r["risk_score"]) for r in csv.DictReader(source)}
@@ -68,9 +97,9 @@ def test_tiny_ordinary_file_works_on_every_page():
 
 def test_every_case_draws():
     app = go(start(), pages.CASES)
-    box = app.selectbox(key="case_id")
-    for option in box.options[:]:
-        case_id = option.rsplit(" · ", 1)[1]
+    names = list(app.dataframe[0].value["Дело"])
+    assert len(names) == 13
+    for case_id in names:
         app.session_state["case_id"] = case_id
         app.run()
         assert not app.exception, case_id
@@ -144,7 +173,7 @@ def test_each_file_keeps_its_own_marks_when_switching():
 
 
 def test_account_and_case_marks_are_scoped_too():
-    app = go(start(), pages.GRAPH)
+    app = go_accounts(start())
     press(app, "mark_счёт_")
     press(go(app, pages.CASES), "mark_дело_")
     assert len(marked(app)) == 2
@@ -153,14 +182,14 @@ def test_account_and_case_marks_are_scoped_too():
 
 
 def test_unreadable_file_shows_no_marks():
-    app = go(start(), pages.GRAPH)
+    app = go_accounts(start())
     press(app, "mark_счёт_")
     upload(app, b"a,b\n1,2\n")
     assert len(app.error) == 1 and marked(app) == set()
 
 
 def test_marks_are_not_shared_between_sessions():
-    app = go(start(), pages.GRAPH)
+    app = go_accounts(start())
     press(app, "mark_счёт_")
     assert marked(app) and marked(start()) == set()
 
@@ -170,3 +199,95 @@ def test_app_is_local_only_by_default():
     assert settings["server"]["address"] == "127.0.0.1"
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "streamlit run app.py --server.address 127.0.0.1\n" in readme
+
+
+# --- the demo file and a refresh --------------------------------------------
+
+def is_open(app):
+    return any(m.label == "Транзакций" for m in app.metric)
+
+
+def test_the_demo_opens_again_after_a_refresh():
+    app = open_demo()
+    assert is_open(app) and address(app) == {"demo": "1"}
+    again = refresh(refresh(app))
+    assert not again.exception and is_open(again)
+    assert again.dataframe[0].value.equals(app.dataframe[0].value)
+
+
+@pytest.mark.parametrize("names", [{}, {"demo": "0"}, {"demo": "../../etc/passwd"}, {"file": "x.csv"}])
+def test_other_addresses_open_nothing(names):
+    app = visit(**names)
+    assert not app.exception and not is_open(app)
+
+
+def test_an_own_file_replaces_the_demo_in_the_address():
+    app = upload(open_demo(), OTHER)
+    assert is_open(app) and address(app) == {}
+    assert not is_open(refresh(app))  # the user's file is not kept anywhere
+
+
+def test_scores_are_the_same_after_a_refresh():
+    first = open_demo()
+    second = go(refresh(first), pages.RISKS)
+    assert second.dataframe[0].value.equals(go(first, pages.RISKS).dataframe[0].value)
+
+
+# --- one place for each thing -----------------------------------------------
+
+def test_one_button_opens_the_demo_and_only_while_it_is_closed():
+    def demo_buttons(app):
+        return [b for b in app.button if b.label == "Открыть демо-файл"]
+
+    assert len(demo_buttons(visit())) == 1
+    assert not demo_buttons(open_demo())
+
+
+def test_the_disclaimer_is_shown_once_everywhere():
+    def shown(app):
+        return [e.value for e in [*app.caption, *app.warning]].count(DISCLAIMER)
+
+    assert shown(visit()) == 1
+    for page in pages.PAGES:
+        assert shown(go(start(), page)) == 1, page
+
+
+def downloads(app):
+    return [d.proto.label for d in app.get("download_button")]
+
+
+def test_every_download_is_still_offered():
+    assert "Скачать results.csv" in downloads(go(start(), pages.RISKS))
+    assert "Скачать полный расчёт (JSON)" in downloads(go(start(), pages.ABOUT))
+    app = go_accounts(start())
+    press(app, "mark_счёт_")
+    assert {"Скачать отчёт (CSV)", "Скачать список"} <= set(downloads(app))
+    every = [label for page in pages.PAGES for label in downloads(go(start(), page))]
+    assert every.count("Скачать results.csv") == 1
+
+
+def test_results_are_not_offered_for_a_partly_read_file():
+    app = go(start(DEMO + b"T999999,bad,row\n"), pages.RISKS)
+    assert "Скачать results.csv" not in downloads(app)
+    assert any("results.csv недоступен" in c.value for c in app.caption)
+
+
+def test_nothing_important_left_the_risk_page():
+    app = go(start(), pages.RISKS)
+    text = " ".join([*(str(e.proto.body) for e in app.get("html")), *(m.value for m in app.markdown),
+                     *(s.value for s in app.subheader)])
+    for part in ("из 100", "Почему такая оценка", "Возможное обычное объяснение", "Что проверить дальше"):
+        assert part in text
+    assert any(e.label.startswith("Расчёт: ") for e in app.expander)
+    assert {"Отметить для проверки", "Открыть дело", "Открыть в графе", "Сохранить мнение"} <= {b.label for b in app.button}
+
+
+def test_nothing_important_left_the_case_page():
+    app = go(start(), pages.CASES)
+    heads = [s.value for s in app.subheader]
+    for part in ("Что обнаружено", "Что проверить дальше", "Хронология", "Счета в деле", "Общие счета между делами",
+                 "Почему это одно дело", "Возможное обычное объяснение", "Мнения аналитика"):
+        assert part in heads
+    steps = next(d.value for d in app.dataframe if "Почему в деле" in d.value)
+    assert len(steps) == 5 and all(steps["Почему в деле"])
+    assert app.get("plotly_chart")

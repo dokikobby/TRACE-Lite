@@ -29,22 +29,30 @@ def choose_file() -> tuple[bytes, str] | None:
         st.header("Файл")
         upload = st.file_uploader("Загрузите CSV с транзакциями", type=["csv"], key="upload")
         if upload is not None:
-            st.session_state["use_demo"] = False
+            _remember_demo(False)
             return upload.getvalue(), upload.name
-        if DEMO.exists():
-            st.button("Открыть демо-файл", key="demo", width="stretch",
-                      on_click=st.session_state.__setitem__, args=("use_demo", True))
-            if st.session_state.get("use_demo"):
-                return DEMO.read_bytes(), DEMO.name
+    # A refresh starts a new session. The address then says that the demo was open.
+    if DEMO.exists() and st.session_state.get("use_demo", st.query_params.get("demo") == "1"):
+        _remember_demo(True)
+        return DEMO.read_bytes(), DEMO.name
     return None
+
+
+def _remember_demo(is_open: bool) -> None:
+    """Only this one fact goes into the address: nothing from a file or a review."""
+    st.session_state["use_demo"] = is_open
+    if is_open and st.query_params.get("demo") != "1":
+        st.query_params["demo"] = "1"
+    elif not is_open and "demo" in st.query_params:
+        del st.query_params["demo"]
 
 
 def marked_list(analysis: Analysis) -> None:
     marked = pages.review_marks(analysis)
     with st.sidebar:
-        st.header("Отмечено для проверки")
+        st.header("Временные отметки")
+        st.caption(("" if marked else "Пока пусто. ") + "Отметки пропадут после обновления страницы. Это не сохранённые мнения.")
         if not marked:
-            st.caption("Пока пусто. Отметки относятся только к этому файлу и хранятся до закрытия или обновления страницы.")
             return
         out = io.StringIO()
         writer = csv.writer(out, lineterminator="\n")
@@ -62,6 +70,7 @@ def main() -> None:
     # The progress message has its own place. Without it the message pushed the
     # widgets below aside, and after a change of file they looked empty.
     progress = st.container()
+    top = st.container(key="top")
     source = choose_file()
     if source is None:
         pages.welcome_page(demo=DEMO.exists())
@@ -76,20 +85,23 @@ def main() -> None:
         st.error(f"Ошибка в настройках. {error}")
         return
 
-    theme.header(head, source[1], pages.file_summary(analysis))
-    st.session_state.setdefault("page", pages.DATA)
+    theme.header(head, source[1])
+    pages.start_at_top(top)
+    st.session_state.setdefault("page", pages.OVERVIEW)
     page = st.segmented_control("Раздел", pages.PAGES, key="page", required=True, label_visibility="collapsed")
+    pages.note_visit(page)
     {
-        pages.DATA: pages.data_page,
+        pages.OVERVIEW: pages.overview_page,
         pages.RISKS: pages.risks_page,
         pages.CASES: pages.cases_page,
         pages.GRAPH: pages.graph_page,
         pages.ABOUT: pages.about_page,
     }[page](analysis)
-    marked_list(analysis)
     feedback_view.sidebar(analysis)
-    st.divider()
-    st.caption(DISCLAIMER)
+    marked_list(analysis)
+    if page != pages.ABOUT:  # that page opens with the same words
+        st.divider()
+        st.caption(DISCLAIMER)
 
 
 main()

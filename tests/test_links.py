@@ -147,8 +147,9 @@ def test_no_calculation_or_export_uses_links():
 # --- on the screen ----------------------------------------------------------
 
 def open_case(name):
-    app = go(start(), pages.CASES)
-    return app.selectbox(key="case_id").set_value(name).run()
+    app = start()
+    app.session_state["case_id"] = name
+    return go(app, pages.CASES)
 
 
 def text_of(app):
@@ -172,8 +173,8 @@ def test_notice_denies_every_forbidden_conclusion():
 def test_buttons_open_the_other_case_and_the_graph():
     app = open_case("CASE-T000689")
     app.button(key="linkcase_CASE-T000212").click().run()
-    assert app.selectbox(key="case_id").value == "CASE-T000212" and not app.exception
-    assert "Открыто дело CASE-T000212" in text_of(app)
+    assert app.session_state["case_id"] == "CASE-T000212" and not app.exception
+    assert any('tl-name">CASE-T000212<' in block.proto.body for block in app.get("html"))
     app.button(key="linkacc_CASE-T000689_ACC0188").click().run()
     assert app.session_state["page"] == pages.GRAPH and app.selectbox(key="graph_account").value == "ACC0188"
 

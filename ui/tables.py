@@ -77,7 +77,21 @@ def contribution_table(score) -> pd.DataFrame:
     )
 
 
-def timeline_table(analysis: Analysis, case) -> pd.DataFrame:
+def case_table(analysis: Analysis) -> pd.DataFrame:
+    """One row for each case, in the order the analysis put them."""
+    return pd.DataFrame(
+        [
+            {
+                "Оценка": c.score, "Уровень": LEVEL_MARK[c.level], "Схема": c.title, "Операций": len(c.transactions),
+                "Счетов": len(c.roles), "Оборот, ₸": c.turnover, "Начало": c.start, "Дело": c.id,
+            }
+            for c in analysis.cases
+        ]
+    )
+
+
+def timeline_table(analysis: Analysis, case, reviews: dict[str, str]) -> pd.DataFrame:
+    """Every step of a case, why it belongs here and the newest opinion about it."""
     rows, previous = [], None
     for n, t in enumerate(case.transactions, start=1):
         rows.append(
@@ -86,6 +100,7 @@ def timeline_table(analysis: Analysis, case) -> pd.DataFrame:
                 "После предыдущей": duration((t.ts - previous).total_seconds()) if previous else "",
                 "Операция": t.id, "Отправитель": t.sender, "Получатель": t.receiver,
                 "Сумма, ₸": t.amount, "Оценка": analysis.transactions[t.id].value,
+                "Мнение": reviews.get(t.id, ""), "Почему в деле": "; ".join(case.membership[t.id]),
             }
         )
         previous = t.ts

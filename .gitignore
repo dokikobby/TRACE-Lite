@@ -56,3 +56,19 @@ credentials*.json
 *.tgz
 *.7z
 *.rar
+
+# Tokens and passwords under other common names, temporary files and tool caches.
+secrets*.toml
+secrets*.json
+token*.txt
+*.token
+password*
+.netrc
+service_account*.json
+*.bak
+*.tmp
+*~
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/

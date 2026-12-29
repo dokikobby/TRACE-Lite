@@ -8,13 +8,14 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from test_app import DEMO, OTHER, go, press, start, upload
+from test_app import DEMO, OTHER, address, go, open_demo, press, refresh, start, upload
 
 import export_results
 from feedback import store
@@ -255,6 +256,10 @@ def review(app, status, comment=""):
     return next(b for b in app.button if b.label == "Сохранить мнение").click().run()
 
 
+def sha_of_demo():
+    return load_csv(DEMO, load_columns(), "x").fingerprint
+
+
 def html(blocks):
     return " ".join(str(e.proto.body) for e in blocks.get("html"))
 
@@ -268,7 +273,7 @@ def saved(journal):
         return db.execute("SELECT subject_type, subject_id, status, comment, score_shown FROM feedback ORDER BY id").fetchall()
 
 
-def test_reviewing_a_transaction_and_a_case(journal):
+def test_reviewing_a_transaction_and_an_earlier_review_of_a_case(journal):
     app = go(start(), pages.RISKS)
     app.text_input(key="risk_query").set_value("T000622").run()
     review(app, NEEDS_REVIEW, "первое")
@@ -277,8 +282,10 @@ def test_reviewing_a_transaction_and_a_case(journal):
     review(app, SUSPICIOUS, "второе <b>x</b>")
     assert [e.label for e in app.expander if "Прежние" in e.label] == ["Прежние мнения: 1"]
     assert "первое" in html(app) and "второе &lt;b&gt;x&lt;/b&gt;" in html(app)
+    # A case could be reviewed as a whole before. Such entries stay and are shown.
+    add(journal, NO_ISSUE, dataset=sha_of_demo(), kind=CASE, name="CASE-T000552", score=100)
     go(app, pages.CASES)
-    review(app, NO_ISSUE)
+    assert "CASE-T000552</b> дело целиком" in html(app.main) and "Проблем не найдено" in html(app.main)
     assert saved(journal) == [
         (TRANSACTION, "T000622", NEEDS_REVIEW, "первое", 95),
         (TRANSACTION, "T000622", SUSPICIOUS, "второе <b>x</b>", 95),
@@ -305,8 +312,8 @@ def test_nothing_is_saved_without_a_status(journal):
 
 
 def test_a_new_session_shows_earlier_reviews():
-    review(go(start(), pages.CASES), SUSPICIOUS, "вчерашнее")
-    app = go(start(), pages.CASES)
+    review(go(start(), pages.RISKS), SUSPICIOUS, "вчерашнее")
+    app = go(start(), pages.RISKS)
     assert "вчерашнее" in html(app) and "Подозрительно" in sidebar(app)
 
 
@@ -342,10 +349,12 @@ def test_reviews_are_marked_as_written_by_a_person():
         assert part in feedback_view.NOTE
 
 
-def test_a_transfer_can_be_reviewed_on_the_graph(journal):
+def test_a_transfer_picked_on_the_graph_is_reviewed_on_the_risk_page(journal):
     app = go(start(), pages.GRAPH)
     app.session_state["graph_pick"] = ("pair", "ACC0141", "ACC0023")
     app.run()
+    assert not app.radio and not app.text_area
+    app.button(key="graph_tx_to_risks").click().run()
     assert not review(app, SUSPICIOUS).exception
     assert saved(journal) == [(TRANSACTION, "T000554", SUSPICIOUS, "", 100)]
 
@@ -353,9 +362,151 @@ def test_a_transfer_can_be_reviewed_on_the_graph(journal):
 def test_quick_marks_and_reviews_are_independent(journal):
     app = go(start(), pages.CASES)
     press(app, "mark_дело_")
+    go(app, pages.RISKS)
+    press(app, "mark_операция_")
     assert not journal.exists()
     review(app, NO_ISSUE)
-    assert any(b.key.startswith("unmark_дело_") for b in app.button)
+    assert any(b.key.startswith("unmark_операция_") for b in app.button)
+    assert any(b.key.startswith("unmark_дело_") for b in go(app, pages.CASES).button)
+
+
+# --- time -------------------------------------------------------------------
+
+LATE = "2026-12-29T19:30:00+00:00"  # already the next day in Almaty
+
+
+def add_at(path, moment, dataset=A, name="T1", status=SUSPICIOUS):
+    """An entry written at a known moment, in the form the journal uses."""
+    add(path)  # creates the journal
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO feedback VALUES (NULL, ?, ?, 'transaction', ?, ?, '', 80, ?)",
+                   (moment, dataset, name, status, CONFIG))
+
+
+@pytest.fixture
+def server_zone(monkeypatch):
+    """Move the clock of the server to another time zone."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("this system cannot change its time zone here")
+
+    def change(name):
+        monkeypatch.setenv("TZ", name)
+        time.tzset()
+
+    yield change
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Almaty", "America/New_York"])
+@pytest.mark.parametrize("stored, shown", [
+    ("2026-12-29T09:58:30+00:00", "29.12.2026 14:58 (Алматы, UTC+5)"),
+    (LATE, "30.12.2026 00:30 (Алматы, UTC+5)"),
+    ("2026-12-31T19:00:00+00:00", "01.01.2027 00:00 (Алматы, UTC+5)"),
+    ("2026-12-29T14:58:30+05:00", "29.12.2026 14:58 (Алматы, UTC+5)"),  # local time already: not moved twice
+])
+def test_time_is_shown_in_almaty_wherever_the_server_is(journal, server_zone, zone, stored, shown):
+    server_zone(zone)
+    add_at(journal, stored, dataset=B)
+    entry, = store.entries(journal, B)
+    assert feedback_view._when(entry) == shown == feedback_view._when(entry)
+
+
+def test_showing_the_time_changes_nothing_in_the_journal(journal, server_zone):
+    server_zone("America/New_York")
+    add(journal)
+    entry, = store.entries(journal, A)
+    before = journal.read_bytes()
+    feedback_view._when(entry)
+    with closing(sqlite3.connect(journal)) as db:
+        text, = db.execute("SELECT created_at FROM feedback").fetchone()
+    assert text.endswith("+00:00") and datetime.fromisoformat(text) == entry.created_at
+    assert abs(datetime.now(timezone.utc) - entry.created_at) < timedelta(minutes=1)
+    assert journal.read_bytes() == before
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Almaty"])
+def test_exported_journal_stays_in_utc(journal, server_zone, zone):
+    server_zone(zone)
+    add_at(journal, LATE, dataset=B)
+    rows = list(csv.reader(io.StringIO(store.journal_csv(store.entries(journal, B), feedback_view.LABELS).lstrip("\ufeff"))))
+    assert rows[0][0] == "Время (UTC)" and rows[1][0] == "2026-12-29 19:30:00"
+
+
+def test_the_screen_shows_almaty_time_and_leaves_transaction_times_alone(journal, server_zone):
+    server_zone("UTC")
+    sha = sha_of_demo()
+    add_at(journal, LATE, dataset=sha, name="T000622")
+    app = go(open_demo(), pages.RISKS)
+    app.text_input(key="risk_query").set_value("T000622").run()
+    assert "30.12.2026 00:30 (Алматы, UTC+5)" in html(app)
+    assert "21.11.2026 11:34:14" in html(app)  # exactly as in transactions.csv
+
+
+# --- after a refresh --------------------------------------------------------
+
+def test_a_saved_review_is_there_after_a_refresh_and_a_mark_is_not(journal):
+    app = go(open_demo(), pages.RISKS)
+    app.text_input(key="risk_query").set_value("T000622").run()
+    press(app, "mark_операция_T000622")
+    review(app, SUSPICIOUS, "до обновления")
+    assert app.sidebar.text  # the temporary mark
+    app = refresh(app)
+    assert not app.exception and "T000622</b> Подозрительно" in sidebar(app)
+    assert not app.sidebar.text
+    go(app, pages.RISKS).text_input(key="risk_query").set_value("T000622").run()
+    assert "до обновления" in html(app)
+    assert saved(journal) == [(TRANSACTION, "T000622", SUSPICIOUS, "до обновления", 95)]
+
+
+def test_saved_is_never_shown_when_the_commit_fails(journal, monkeypatch):
+    app = review(go(open_demo(), pages.RISKS), NEEDS_REVIEW, "первое")
+    assert [s.value for s in app.success] == ["Сохранено."]
+    monkeypatch.setattr(store, "_WAIT", 0.1)
+    with closing(sqlite3.connect(journal, isolation_level=None)) as reader:
+        # Another program is reading: the new row can be prepared, but not committed.
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM feedback").fetchone()
+        review(app, SUSPICIOUS, "не записано")
+        assert not app.exception and not app.success
+        assert any("Мнение не сохранено" in w.value for w in app.warning)
+        assert app.text_area[0].value == "не записано"
+        reader.execute("ROLLBACK")
+    assert [row[3] for row in saved(journal)] == ["первое"]
+    assert "не записано" not in html(app.run())
+
+
+def test_the_address_never_holds_anything_from_a_review():
+    app = go(open_demo(), pages.RISKS)
+    press(app, "mark_операция_")
+    review(app, SUSPICIOUS, "личный комментарий")
+    assert address(app) == {"demo": "1"}
+
+
+# --- honest wording ---------------------------------------------------------
+
+def test_the_form_says_who_can_see_a_review_before_it_is_saved():
+    text = " ".join(c.value for c in go(open_demo(), pages.RISKS).main.caption)
+    assert feedback_view.SHARED in text and feedback_view.PRIVACY in text and feedback_view.NOTE in text
+
+
+def test_storage_is_described_as_the_server_and_not_the_users_computer(journal):
+    app = open_demo()
+    assert "Пока нет" in sidebar(app) and feedback_view.STORAGE in sidebar(app)
+    review(go(app, pages.RISKS), NO_ISSUE)
+    assert feedback_view.STORAGE in sidebar(app) and feedback_view.MAY_BE_LOST in sidebar(app)
+    assert "сервер, а не ваш компьютер" in feedback_view.STORAGE
+    for path in [ROOT / "app.py", *(ROOT / "ui").glob("*.py")]:
+        assert "на этом компьютере" not in path.read_text(encoding="utf-8"), path
+
+
+def test_saved_reviews_and_temporary_marks_have_different_names():
+    app = go(open_demo(), pages.RISKS)
+    headers = [h.value for h in app.sidebar.header]
+    assert headers == ["Файл", "Сохранённые мнения", "Временные отметки"]
+    assert "Это не сохранённые мнения" in sidebar(app)
+    press(app, "mark_операция_")
+    assert "Отметки пропадут после обновления страницы" in sidebar(app)  # also when there are marks
 
 
 # --- nothing private in the repository --------------------------------------
