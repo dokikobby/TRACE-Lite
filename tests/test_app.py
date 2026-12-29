@@ -194,11 +194,15 @@ def test_marks_are_not_shared_between_sessions():
     assert marked(app) and marked(start()) == set()
 
 
-def test_app_is_local_only_by_default():
+def test_readme_commands_are_local_only_and_settings_do_not_block_the_online_app():
     settings = tomllib.loads((ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8"))
-    assert settings["server"]["address"] == "127.0.0.1"
+    assert settings["server"] == {"maxUploadSize": 50}
+    # The page styles are made for a dark page, whatever theme the computer uses.
+    assert settings["theme"]["base"] == "dark"
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "streamlit run app.py --server.address 127.0.0.1\n" in readme
+    commands = [line for line in readme.splitlines() if "streamlit run app.py" in line]
+    assert len(commands) == 3
+    assert all(line.endswith("streamlit run app.py --server.address 127.0.0.1") for line in commands)
 
 
 # --- the demo file and a refresh --------------------------------------------
