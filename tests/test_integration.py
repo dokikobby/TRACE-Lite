@@ -82,7 +82,10 @@ def test_demo_city_jump_without_other_evidence_is_medium(demo):
 
 
 def test_demo_travel_weight_changes_only_travel_scores(demo):
-    """Rules 1.3.0 lowered impossible travel from 72 to 60 and nothing else."""
+    """Rules 1.3.0 lowered impossible travel from 72 to 60 and nothing else.
+
+    Since 1.3.1 a city jump alone is limited to 69, whatever its weight.
+    """
     config = load_config()
     old_rule = dataclasses.replace(config.rules["impossible_travel"], points=72)
     config = dataclasses.replace(config, rules={**config.rules, "impossible_travel": old_rule})
@@ -93,10 +96,10 @@ def test_demo_travel_weight_changes_only_travel_scores(demo):
         return {k: (before[k].value, after[k].value) for k in after if before[k] != after[k]}
 
     assert changed("transactions") == {
-        "T000181": (82, 70), "T000386": (82, 70), "T000583": (82, 70), "T000800": (72, 60)}
+        "T000181": (82, 70), "T000386": (82, 70), "T000583": (82, 70), "T000800": (69, 60)}
     assert changed("accounts") == {
-        "ACC0026": (72, 60), "ACC0058": (82, 70), "ACC0069": (82, 70), "ACC0206": (82, 70),
-        "ACC0021": (22, 18), "ACC0109": (25, 21), "ACC0145": (25, 21), "ACC0225": (25, 21)}
+        "ACC0026": (69, 60), "ACC0058": (82, 70), "ACC0069": (82, 70), "ACC0206": (82, 70),
+        "ACC0021": (21, 18), "ACC0109": (25, 21), "ACC0145": (25, 21), "ACC0225": (25, 21)}
     assert old.cases == demo.cases and len(demo.cases) == 13
 
 
