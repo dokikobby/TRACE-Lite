@@ -25,6 +25,7 @@ class Rule:
     links_cases: bool = False  # may join transactions into a case
     original: bool = False  # not among the organizers' examples
     size_only: bool = False  # looks only at the amount: never enough alone for High
+    profile_only: bool = False  # rests on the city or account age: never enough for High
     relay: bool = False  # a weak sign, but it shows money being passed on
 
     @property

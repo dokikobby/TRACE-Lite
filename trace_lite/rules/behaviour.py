@@ -269,7 +269,7 @@ RULES = [
         "Оплата через web не учитывается: там город может быть неточным.",
         PATTERN, 60, detect_impossible_travel,
         {"max_kmh": 900, "min_km": 200, "ignore_channels": ["web"]},
-        original=True,
+        original=True, profile_only=True,
     ),
     Rule(
         "extreme_amount", "Исключительно крупная сумма",
@@ -293,11 +293,13 @@ RULES = [
         "new_sender", "Новый счёт с крупной суммой",
         "Недавно открытый счёт отправляет крупную сумму.",
         SUPPORT, 10, detect_new_sender, {"max_age_days": 31, "min_amount": 100000},
+        profile_only=True,
     ),
     Rule(
         "new_receiver", "Недавно открытый получатель",
         "Возраст получателя вычислен по его собственным переводам.",
         SUPPORT, 5, detect_new_receiver, {"max_age_days": 31, "min_amount": 100000},
+        profile_only=True,
     ),
     Rule(
         "rapid_series", "Серия за несколько минут",
